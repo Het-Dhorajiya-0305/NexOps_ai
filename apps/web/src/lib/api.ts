@@ -1,13 +1,20 @@
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001";
+import axios from "axios";
 
+const API_URL =
+  process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001";
+
+const api = axios.create({
+  baseURL: API_URL,
+  withCredentials: true,
+  headers: {
+    "Content-Type": "application/json",
+  },
+});
+
+// Backend health check
 export async function getBackendHealth() {
-    const response = await fetch(`${API_URL}/api/health`, {
-        cache: "no-store",
-    });
-
-    if (!response.ok) {
-        throw new Error("Backend connection failed");
-    }
-
-    return response.json();
+  const response = await api.get("/api/health");
+  return response.data;
 }
+
+export default api; 
