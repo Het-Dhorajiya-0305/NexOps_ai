@@ -11,7 +11,7 @@ import {
     Pencil,
     Loader2,
     FolderOpen,
-    Code2,
+    Code2
 } from "lucide-react";
 
 import api from "@/lib/api";
@@ -43,6 +43,15 @@ export default function ProjectsPage() {
     const [showCreateModal, setShowCreateModal] = useState(false);
     const [editingProject, setEditingProject] = useState<Project | null>(null);
 
+    const [githubMessage, setGithubMessage] = useState("");
+
+    const handleConnectGitHub = () => {
+        const API_URL =
+            process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001";
+
+        window.location.href = `${API_URL}/api/github/connect`;
+    };
+
     const fetchProjects = async () => {
         try {
             setLoading(true);
@@ -60,6 +69,23 @@ export default function ProjectsPage() {
 
     useEffect(() => {
         fetchProjects();
+    }, []);
+
+    useEffect(() => {
+        const params = new URLSearchParams(window.location.search);
+        const githubStatus = params.get("github");
+
+        if (githubStatus === "connected") {
+            setGithubMessage("GitHub connected successfully!");
+        } else if (githubStatus === "cancelled") {
+            setGithubMessage("GitHub connection was cancelled.");
+        } else if (githubStatus === "error") {
+            setGithubMessage("GitHub connection failed. Please try again.");
+        }
+
+        if (githubStatus) {
+            window.history.replaceState({}, "", "/projects");
+        }
     }, []);
 
     const filteredProjects = projects.filter((project) =>
@@ -106,13 +132,25 @@ export default function ProjectsPage() {
                             </p>
                         </div>
 
-                        <button
-                            className="create-project-btn"
-                            onClick={() => setShowCreateModal(true)}
-                        >
-                            <Plus size={19} />
-                            New Project
-                        </button>
+                        <div className="projects-header-actions">
+
+                            <button
+                                className="connect-github-btn"
+                                onClick={handleConnectGitHub}
+                            >
+                                <Code2 size={19} />
+                                Connect GitHub
+                            </button>
+
+                            <button
+                                className="create-project-btn"
+                                onClick={() => setShowCreateModal(true)}
+                            >
+                                <Plus size={19} />
+                                New Project
+                            </button>
+
+                        </div>
                     </div>
 
                     <div className="projects-stats">
@@ -309,6 +347,14 @@ export default function ProjectsPage() {
                     onClose={() => setEditingProject(null)}
                     onSuccess={fetchProjects}
                 />
+            )}
+            {githubMessage && (
+                <div className="github-status-message">
+                    {githubMessage}
+                    <button onClick={() => setGithubMessage("")}>
+                        ×
+                    </button>
+                </div>
             )}
         </div>
     );

@@ -1,6 +1,8 @@
 import jwt from "jsonwebtoken";
 import crypto from "crypto";
 import User from "../models/User.js";
+import fs from "fs";
+import path from "path";
 
 const GITHUB_AUTHORIZE_URL = "https://github.com/login/oauth/authorize";
 
@@ -39,6 +41,63 @@ const encryptToken = (token) => {
         authTag.toString("hex"),
         encrypted.toString("hex"),
     ].join(":");
+};
+
+// Decrypt GitHub access token
+const decryptToken = (encryptedToken) => {
+    const key = Buffer.from(
+        process.env.GITHUB_TOKEN_ENCRYPTION_KEY,
+        "hex"
+    );
+
+    if (key.length !== 32) {
+        throw new Error("Invalid GitHub encryption key");
+    }
+
+    const [ivHex, authTagHex, encryptedHex] =
+        encryptedToken.split(":");
+
+    const decipher = crypto.createDecipheriv(
+        "aes-256-gcm",
+        key,
+        Buffer.from(ivHex, "hex")
+    );
+
+    decipher.setAuthTag(Buffer.from(authTagHex, "hex"));
+
+    const decrypted = Buffer.concat([
+        decipher.update(Buffer.from(encryptedHex, "hex")),
+        decipher.final(),
+    ]);
+
+    return decrypted.toString("utf8");
+};
+
+// Generate GitHub App JWT
+const generateGitHubAppJWT = () => {
+    const privateKeyPath = path.resolve(
+        process.cwd(),
+        process.env.GITHUB_PRIVATE_KEY_PATH
+    );
+
+    const privateKey = fs.readFileSync(
+        privateKeyPath,
+        "utf8"
+    );
+
+    const now = Math.floor(Date.now() / 1000);
+
+    return jwt.sign(
+        {
+            iat: now - 60,
+            exp: now + 9 * 60,
+            iss: process.env.GITHUB_APP_ID,
+        },
+        privateKey,
+        {
+            algorithm: "RS256",
+        }
+    );
 };
 
 // Start GitHub connection
@@ -169,5 +228,203 @@ export const githubCallback = async (req, res) => {
         res.redirect(
             "http://localhost:3000/projects?github=error"
         );
+    }
+};
+
+// Get GitHub App installations accessible to the user
+export const getGitHubInstallations = async (req, res) => {
+    try {
+        const user = await User.findById(req.userId)
+            .select("+github.accessToken");
+
+        if (!user || !user.github?.accessToken) {
+            return res.status(400).json({
+                success: false,
+                message: "Please connect your GitHub account first.",
+            });
+        }
+
+        const accessToken = decryptToken(
+            user.github.accessToken
+        );
+
+        const response = await fetch(
+            "https://api.github.com/user/installations?per_page=100",
+            {
+                headers: {
+                    Authorization: `Bearer ${accessToken}`,
+                    Accept: "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                },
+            }
+        );
+
+        const data = await response.json();
+
+        if (!response.ok) {
+            throw new Error(
+                data.message || "Failed to fetch installations"
+            );
+        }
+
+        const installations = (data.installations || []).map(
+            (installation) => ({
+                id: installation.id,
+                account: installation.account.login,
+                avatar: installation.account.avatar_url,
+                type: installation.target_type,
+                repositorySelection: installation.repository_selection,
+            })
+        );
+
+        return res.status(200).json({
+            success: true,
+            data: installations,
+        });
+
+    } catch (error) {
+        console.error("GitHub Installations Error:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: error.message || "Failed to fetch GitHub installations",
+        });
+    }
+};
+
+
+// Get repositories from a GitHub App installation
+export const getGitHubRepositories = async (req, res) => {
+    try {
+        const { installationId } = req.query;
+
+        if (!installationId || !/^\d+$/.test(installationId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid installation ID is required.",
+            });
+        }
+
+        const user = await User.findById(req.userId)
+            .select("+github.accessToken");
+
+        if (!user || !user.github?.accessToken) {
+            return res.status(400).json({
+                success: false,
+                message: "Please connect your GitHub account first.",
+            });
+        }
+
+        const userAccessToken = decryptToken(
+            user.github.accessToken
+        );
+
+        // Verify that this installation is accessible to this user
+        const installationsResponse = await fetch(
+            "https://api.github.com/user/installations?per_page=100",
+            {
+                headers: {
+                    Authorization: `Bearer ${userAccessToken}`,
+                    Accept: "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                },
+            }
+        );
+
+        const installationsData = await installationsResponse.json();
+
+        if (!installationsResponse.ok) {
+            throw new Error(
+                installationsData.message || "Unable to verify installation"
+            );
+        }
+
+        const installation = (
+            installationsData.installations || []
+        ).find(
+            (item) => String(item.id) === installationId
+        );
+
+        if (!installation) {
+            return res.status(403).json({
+                success: false,
+                message: "This installation is not accessible to your GitHub account.",
+            });
+        }
+
+        // Generate GitHub App JWT
+        const appJWT = generateGitHubAppJWT();
+
+        // Generate installation access token
+        const tokenResponse = await fetch(
+            `https://api.github.com/app/installations/${installationId}/access_tokens`,
+            {
+                method: "POST",
+                headers: {
+                    Authorization: `Bearer ${appJWT}`,
+                    Accept: "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                },
+            }
+        );
+
+        const tokenData = await tokenResponse.json();
+
+        if (!tokenResponse.ok) {
+            throw new Error(
+                tokenData.message || "Failed to generate installation token"
+            );
+        }
+
+        // Fetch repositories
+        const repositoriesResponse = await fetch(
+            "https://api.github.com/installation/repositories?per_page=100",
+            {
+                headers: {
+                    Authorization: `Bearer ${tokenData.token}`,
+                    Accept: "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                },
+            }
+        );
+
+        const repositoriesData = await repositoriesResponse.json();
+
+        if (!repositoriesResponse.ok) {
+            throw new Error(
+                repositoriesData.message || "Failed to fetch repositories"
+            );
+        }
+
+        const repositories = (
+            repositoriesData.repositories || []
+        ).map((repo) => ({
+            id: repo.id,
+            name: repo.name,
+            fullName: repo.full_name,
+            description: repo.description,
+            url: repo.html_url,
+            cloneUrl: repo.clone_url,
+            private: repo.private,
+            defaultBranch: repo.default_branch,
+            language: repo.language,
+            owner: repo.owner.login,
+            ownerAvatar: repo.owner.avatar_url,
+            updatedAt: repo.updated_at,
+        }));
+
+        return res.status(200).json({
+            success: true,
+            total: repositoriesData.total_count,
+            data: repositories,
+        });
+
+    } catch (error) {
+        console.error("GitHub Repositories Error:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: error.message || "Failed to fetch GitHub repositories",
+        });
     }
 };
